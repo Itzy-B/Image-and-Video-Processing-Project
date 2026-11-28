@@ -1,5 +1,4 @@
-
-"""Clock detection and preprocessing for the IVP project."""
+# Original preprocessing implementation: Mehmet Levent Koca.
 
 from __future__ import annotations
 
@@ -13,7 +12,6 @@ import numpy as np
 
 @dataclass(frozen=True)
 class ClockPreprocessConfig:
-    """Parameters used for every input image."""
 
     output_size: int = 512
     crop_scale: float = 1.13
@@ -36,7 +34,6 @@ class ClockPreprocessConfig:
 
 @dataclass
 class ClockRegion:
-    """Processed images and clock geometry for hand detection."""
 
     image_bgr: np.ndarray
     gray: np.ndarray
@@ -53,7 +50,6 @@ class ClockRegion:
     method: Literal['hough_circle', 'contour_circle', 'full_frame_fallback']
 
     def metadata(self) -> dict:
-        """Return detection metadata without image arrays."""
         return {
             'found': self.found,
             'confidence': round(float(self.confidence), 4),
@@ -68,9 +64,8 @@ class ClockRegion:
 
 
 def load_image(path: str | Path) -> np.ndarray:
-    """Load an image in BGR format."""
     path = Path(path)
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    image = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR) if path.is_file() and path.stat().st_size else None
     if image is None:
         raise FileNotFoundError(f'Cannot read image: {path}')
     return image
@@ -146,7 +141,7 @@ def _rank_candidates(
         coherence = float(np.mean(color_distance < 25.0))
 
         score = float(np.clip(
-            0.78 * coverage + 0.10 * size_score + 0.22 * coherence - clutter_penalty,
+            0.72 * coverage + 0.13 * size_score + 0.18 * coherence - clutter_penalty,
             0.0, 1.0,
             ))
 
@@ -186,7 +181,10 @@ def _find_circle(
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     adjusted = clahe.apply(small)
     smooth = cv2.GaussianBlur(adjusted, (5, 5), 1.4)
-    edges = cv2.Canny(smooth, 60, 160)
+    edges = cv2.Canny(smooth, 35, 100)
+    raw_smooth = cv2.GaussianBlur(small, (5, 5), 1.2)
+    raw_edges = cv2.Canny(raw_smooth, 20, 65)
+    edges = cv2.bitwise_or(edges, raw_edges)
 
     min_radius = max(10, int(config.min_radius_fraction * short_side))
     max_radius = max(min_radius + 2, int(0.55 * short_side))
@@ -204,8 +202,17 @@ def _find_circle(
         for x, y, r in detected[0][:100]:
             candidates.append((float(x), float(y), float(r), 'hough_circle'))
 
+    # Try a second Hough pass without contrast equalization.
+    detected = cv2.HoughCircles(raw_smooth, cv2.HOUGH_GRADIENT, dp=1.2,
+                                minDist=max(25, int(short_side * .14)),
+                                param1=75, param2=24, minRadius=min_radius, maxRadius=max_radius)
+    if detected is not None:
+        candidates.extend((float(x), float(y), float(r), "hough_circle") for x, y, r in detected[0][:100])
+
     # Try contour-based candidates as well.
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    raw_contours, _ = cv2.findContours(raw_edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    contours = list(contours) + list(raw_contours)
     min_area = np.pi * min_radius**2 * 0.35
 
     for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:120]:
@@ -268,7 +275,6 @@ def prepare_clock(
         image: np.ndarray,
         config: ClockPreprocessConfig | None = None,
 ) -> ClockRegion:
-    """Return processed images and geometry, with a fallback if detection fails."""
 
     config = config or ClockPreprocessConfig()
     bgr = _to_bgr(image)
@@ -348,12 +354,10 @@ def prepare_clock_from_path(
         path: str | Path,
         config: ClockPreprocessConfig | None = None,
 ) -> ClockRegion:
-    """Load and preprocess an image from disk."""
     return prepare_clock(load_image(path), config)
 
 
 def draw_detection(image: np.ndarray, result: ClockRegion) -> np.ndarray:
-    """Draw the detected circle on a copy of the original image."""
 
     vis = _to_bgr(image).copy()
     x, y = (int(round(v)) for v in result.source_center_xy)

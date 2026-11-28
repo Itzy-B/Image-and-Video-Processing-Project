@@ -1,7 +1,3 @@
-"""Analogue clock reader: Part 1 (preprocessing) is implemented.
-
-Part 2 (hand detection) and Part 3 (time decoding) are not yet implemented.
-"""
 
 from .preprocessing import (
     ClockPreprocessConfig,

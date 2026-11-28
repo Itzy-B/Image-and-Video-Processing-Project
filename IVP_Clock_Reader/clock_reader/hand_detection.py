@@ -1,6 +1,5 @@
 
-"""Part 2: hand detection with the (probabilistic) Hough transform."""
- 
+
 from __future__ import annotations
  
 from dataclasses import dataclass
@@ -18,7 +17,9 @@ class HandCandidate:
     angle_deg: float     # clockwise from 12 o'clock, 0 to 360
     length: float        # as a fraction of the radius R
     thickness_px: float
-    score: float         # total length of supporting segments
+    score: float         # strength of supporting evidence
+    hub: tuple[float, float] | None = None
+    colour: tuple[float, float, float] | None = None
  
  
 @dataclass
@@ -141,7 +142,7 @@ def draw_debug(clock: ClockRegion, hub, anchors: list[Segment], attached: list[S
     return vis
  
  
-def detect_hands(clock: ClockRegion, debug_path: str | Path | None = None) -> list[HandCandidate]:
+def detect_hough_hands(clock: ClockRegion, debug_path: str | Path | None = None) -> list[HandCandidate]:
     R = clock.radius_px
     hub = clock.center_xy  # Step 2 (finding the real hub) comes later.
  
@@ -169,3 +170,12 @@ def detect_hands(clock: ClockRegion, debug_path: str | Path | None = None) -> li
               f'thickness {c.thickness_px:4.1f}px  score {c.score:5.0f}')
     return candidates
  
+
+def detect_hands(clock: ClockRegion, debug_path: str | Path | None = None) -> list[HandCandidate]:
+    from .radial import find_radial_hands
+    hub, candidates = find_radial_hands(clock)
+    for candidate in candidates:
+        candidate.hub = hub
+    if debug_path is not None:
+        cv2.imwrite(str(debug_path), draw_debug(clock, hub, [], [], [], candidates))
+    return candidates

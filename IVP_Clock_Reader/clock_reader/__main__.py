@@ -1,9 +1,9 @@
-"""Part 1 command-line demonstration. No hand/time reading."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
@@ -12,6 +12,10 @@ from .preprocessing import draw_detection, load_image, prepare_clock
 
 
 def main() -> None:
+    if len(sys.argv) == 1:
+        from .gui import main as launch
+        launch()
+        return
     parser = argparse.ArgumentParser(description='Detect and preprocess an analogue clock (Part 1 only).')
     parser.add_argument('image', type=Path, help='Path to an original clock photograph')
     parser.add_argument('--out', type=Path, default=Path('preview'), help='Folder for debug images and metadata')

@@ -1,4 +1,3 @@
-"""Runnable stdlib-unittest tests. No training data required."""
 
 import unittest
 from pathlib import Path
@@ -14,7 +13,6 @@ from clock_reader import (
 
 
 def synthetic_clock(center=(280, 225), radius=150, shape=(500, 650)):
-    """Generate a dummy clock automatically (not a manually corrected photo)."""
     h, w = shape
     image = np.full((h, w, 3), (230, 229, 225), np.uint8)
     cv2.circle(image, center, radius + 7, (40, 40, 40), thickness=13)

@@ -1,6 +1,5 @@
 
-"""Run Part 2 on images or folders and save debug images to preview_hands/."""
- 
+
 import sys
 from pathlib import Path
  

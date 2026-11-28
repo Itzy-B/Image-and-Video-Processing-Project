@@ -1,23 +1,15 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import csv
-import io
 from dataclasses import dataclass
 from pathlib import Path
 
 from .hand_detection import HandCandidate, angle_diff_deg, detect_hands
-from .preprocessing import prepare_clock_from_path
+from .evaluation import time_minutes, time_error, tolerance_score, summarize
 
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.bmp')
-FALLBACK_TIME = '12:00'      # need to change possibly
-
-LENGTH_WEIGHT = 100.0        
-RANK_WEIGHT = 3.0            
-OVERLAP_PENALTY = 6.0        
-TOP_K = 4                    
-
+FALLBACK_TIME = '12:00'
 
 @dataclass
 class TimeReading:
@@ -31,16 +23,6 @@ class TimeReading:
         return f'{self.hour or 12:02d}:{self.minute:02d}'
 
 
-def remove_second_hand(cands: list[HandCandidate]) -> list[HandCandidate]:
-    if len(cands) < 3:
-        return cands
-    thinnest = min(cands, key=lambda c: c.thickness_px)
-    others = [c for c in cands if c is not thinnest]
-    much_thinner = thinnest.thickness_px < 0.5 * min(c.thickness_px for c in others)
-    longest = thinnest.length >= max(c.length for c in others) - 0.05
-    return others if much_thinner and longest else cands
-
-
 def angles_to_time(hour_angle: float, minute_angle: float) -> tuple[int, int, float]:
     minute = round(minute_angle / 6) % 60                 
     hour = round((hour_angle - 0.5 * minute) / 30) % 12   
@@ -49,17 +31,31 @@ def angles_to_time(hour_angle: float, minute_angle: float) -> tuple[int, int, fl
 
 
 def choose_hands(cands: list[HandCandidate]) -> TimeReading | None:
-    top = remove_second_hand(cands[:TOP_K])
+    top = cands[:8]
+    if not top:
+        return None
     best = None
+    strongest = max(c.score for c in top)
     for i, hour_hand in enumerate(top):
         for j, minute_hand in enumerate(top):
-            hour, minute, cost = angles_to_time(hour_hand.angle_deg, minute_hand.angle_deg)
+            hour, minute, residual = angles_to_time(hour_hand.angle_deg, minute_hand.angle_deg)
+            cost = residual * .45
+            cost += 13 * (2 - (hour_hand.score + minute_hand.score) / max(strongest, .001))
+            cost += 38 * max(0, hour_hand.length - minute_hand.length + .015)
+            cost += 5 * max(0, .38 - hour_hand.length) + 5 * max(0, .58 - minute_hand.length)
             if i == j:
-                cost += OVERLAP_PENALTY                   
-                cost += RANK_WEIGHT * i
+                cost += 10
             else:
-                cost += RANK_WEIGHT * (i + j - 1)         
-            cost += LENGTH_WEIGHT * max(0.0, hour_hand.length - minute_hand.length)
+                cost += 10 * max(0, (minute_hand.thickness_px - hour_hand.thickness_px) / 8)
+                if hour_hand.colour is not None and minute_hand.colour is not None:
+                    chroma = sum((a-b)**2 for a,b in zip(hour_hand.colour[1:], minute_hand.colour[1:]))**.5
+                    cost += min(8, chroma * .17)
+            # A very narrow third hand is usually the seconds hand.
+            if len(top) >= 3:
+                widest = max(c.thickness_px for c in top[:4])
+                for c in (hour_hand, minute_hand):
+                    if c.thickness_px < .55 * widest and c.length > .65:
+                        cost += 3
             if best is None or cost < best.cost:
                 best = TimeReading(hour, minute, hour_hand, minute_hand, cost)
     return best
@@ -67,42 +63,38 @@ def choose_hands(cands: list[HandCandidate]) -> TimeReading | None:
 
 def read_time(hand_candidates: list[HandCandidate]) -> str:
     reading = choose_hands(hand_candidates)
-    return FALLBACK_TIME if reading is None else reading.text() # possiby remove
+    return FALLBACK_TIME if reading is None else reading.text()
 
 
 def read_image_time(path: str | Path, debug_path: str | Path | None = None,
                     verbose: bool = False) -> str:
-    try:
-        clock = prepare_clock_from_path(path)
-        quiet = contextlib.nullcontext() if verbose else contextlib.redirect_stdout(io.StringIO())
-        with quiet:  
-            candidates = detect_hands(clock, debug_path=debug_path)
-        return read_time(candidates)
-    except Exception as error:  # possibly change
-        print(f'  WARNING: {Path(path).name}: {error}')
-        return FALLBACK_TIME
+    from .analysis import analyze_image
+    result = analyze_image(path)
+    if debug_path is not None:
+        import cv2
+        cv2.imwrite(str(debug_path), result.hand_overlay())
+    if verbose:
+        print(result.status, f'{result.elapsed_ms:.1f} ms')
+    return result.prediction
 
 
 def parse_time(text: str) -> int:
-    """'3:07', '03:07' or '15:07:00' -> minutes after 12 o'clock (0 to 719)."""
-    hour, minute = (int(part) for part in text.strip().split(':')[:2])
-    return (hour % 12) * 60 + minute
+    return time_minutes(text)
 
 
 def time_error_minutes(predicted: str, actual: str) -> int:
-    d = abs(parse_time(predicted) - parse_time(actual))
-    return min(d, 720 - d)  
+    return time_error(predicted, actual)
 
 
 def find_image(folder: Path, image_id: str) -> Path | None:
-    """Kaggle ids may or may not include the file extension."""
     options = [folder / image_id] + [folder / f'{image_id}{ext}' for ext in IMAGE_EXTENSIONS]
-    return next((p for p in options if p.is_file()), None)
+    match = next((p for p in options if p.is_file()), None)
+    if match is not None:
+        return match
+    return next((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and p.stem.casefold() == Path(image_id).stem.casefold()), None)
 
 
 def load_labels(csv_path: Path) -> list[tuple[str, str]]:
-    """Read (image id, 'h:mm') pairs. The first column is the id. The time comes from a column
-    with 'time' in its name, or from 'hour' + 'minute' columns, or else the second column."""
     with open(csv_path, newline='', encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     if not rows:
@@ -131,7 +123,7 @@ def evaluate(image_dir: Path, labels_csv: Path, debug_dir: Path | None = None,
         predicted = read_image_time(path, debug)
         error = time_error_minutes(predicted, actual)
         errors.append(error)
-        rows.append((image_id, actual, predicted, error))
+        rows.append((image_id, actual, predicted, error, tolerance_score(error)))
         if error > 0:
             print(f'  {image_id}: predicted {predicted}, actual {actual} ({error} min off)')
 
@@ -141,45 +133,31 @@ def evaluate(image_dir: Path, labels_csv: Path, debug_dir: Path | None = None,
         return
     print(f'\n{n} images')
     print(f'  exact:         {sum(e == 0 for e in errors) / n:6.1%}')
-    print(f'  within 5 min:  {sum(e <= 5 for e in errors) / n:6.1%}')
+    print(f'  within 2 min:  {sum(e <= 2 for e in errors) / n:6.1%}')
+    print(f'  within 10 min: {sum(e <= 10 for e in errors) / n:6.1%}')
+    print(f'  within 30 min: {sum(e <= 30 for e in errors) / n:6.1%}')
+    print(f'  tolerance score: {summarize(errors)["score"]:6.1%}')
     print(f'  mean error:    {sum(errors) / n:6.1f} min')
 
     if out_csv is not None:
         out_csv.parent.mkdir(parents=True, exist_ok=True)
         with open(out_csv, 'w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            writer.writerow(['id', 'actual', 'predicted', 'error_min'])
+            writer.writerow(['id', 'actual', 'predicted', 'error_min', 'score'])
             writer.writerows(rows)
         print(f'Predictions saved to: {out_csv.resolve()}')
 
 
 def make_submission(image_dir: Path, out_csv: Path, sample_csv: Path | None = None) -> None:
-    if sample_csv is not None: 
-        with open(sample_csv, newline='', encoding='utf-8-sig') as f:
-            reader = csv.reader(f)
-            header = next(reader)[:2]
-            ids = [row[0] for row in reader if row]
-    else:
-        header = ['id', 'time']
-        ids = sorted(p.stem for p in image_dir.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS)
-
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-    missing = 0
-    with open(out_csv, 'w', newline='', encoding='utf-8') as f:
-        writer = csv.writer(f)
-        writer.writerow(header)
-        for k, image_id in enumerate(ids, 1):
-            path = find_image(image_dir, image_id)
-            if path is None:
-                missing += 1
-                predicted = FALLBACK_TIME
-            else:
-                predicted = read_image_time(path)
-            writer.writerow([image_id, predicted])
-            if k % 50 == 0:
-                print(f'  {k}/{len(ids)} done')
-    if missing:
-        print(f'WARNING: {missing} images not found; wrote {FALLBACK_TIME} for them.')
+    from .dataset import load_ids, image_paths, write_submission
+    ids = load_ids(sample_csv) if sample_csv is not None else sorted(p.name for p in image_dir.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS)
+    paths = image_paths(image_dir, ids)
+    predictions = []
+    for k, (image_id, path) in enumerate(zip(ids, paths), 1):
+        predictions.append((image_id, read_image_time(path)))
+        if k % 10 == 0:
+            print(f'{k}/{len(ids)} done')
+    write_submission(out_csv, predictions)
     print(f'Submission saved to: {out_csv.resolve()}')
 
 
@@ -204,6 +182,8 @@ def main() -> None:
     p_sub.add_argument('--sample', type=Path, help="Kaggle's sample submission CSV (ids + header)")
     p_sub.add_argument('--out', type=Path, default=Path('submissions/submission.csv'))
 
+    import cv2
+    cv2.setNumThreads(1)
     args = parser.parse_args()
     if args.command == 'read':
         for path in args.images:
